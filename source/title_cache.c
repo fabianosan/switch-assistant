@@ -17,9 +17,19 @@ typedef struct {
     u64 offset;
 } TitleIndexEntry;
 
-static TitleIndexEntry *g_title_index_entries;
-static size_t g_title_index_entry_count;
+// The index is searched on the SD card instead of being loaded: it holds
+// ~18k entries (~280 KB) and the sysmodule heap is 1 MB, shared with the
+// socket buffers and discovery payloads.
+#define TITLE_INDEX_HEADER_SIZE 16
+#define TITLE_INDEX_MAX_ENTRIES 100000
+// Application ids start here; system modules and applets sit below and are
+// never in titles.txt, so they skip the SD card lookup entirely.
+#define TITLE_FIRST_APPLICATION_ID 0x0100000000010000ULL
+
 static bool g_title_index_loaded;
+static bool g_title_index_valid;
+static u32 g_title_index_count;
+static u64 g_last_missed_application_id;
 static u64 g_cached_application_id;
 static char g_cached_name[0x200];
 
@@ -76,32 +86,10 @@ static bool parse_title_id(const char *value, u64 *application_id) {
     return true;
 }
 
-static int compare_title_entries(const void *lhs, const void *rhs) {
-    const TitleIndexEntry *a = (const TitleIndexEntry *) lhs;
-    const TitleIndexEntry *b = (const TitleIndexEntry *) rhs;
-    if (a->application_id < b->application_id) {
-        return -1;
-    }
-    if (a->application_id > b->application_id) {
-        return 1;
-    }
-    return 0;
-}
-
 static int compare_installed_games(const void *lhs, const void *rhs) {
     const InstalledGame *a = (const InstalledGame *) lhs;
     const InstalledGame *b = (const InstalledGame *) rhs;
     return strcasecmp(a->name, b->name);
-}
-
-static int compare_title_entries_by_offset(const void *lhs, const void *rhs) {
-    int result = compare_title_entries(lhs, rhs);
-    if (result != 0) {
-        return result;
-    }
-    const TitleIndexEntry *a = (const TitleIndexEntry *) lhs;
-    const TitleIndexEntry *b = (const TitleIndexEntry *) rhs;
-    return a->offset < b->offset ? -1 : a->offset > b->offset;
 }
 
 static bool parse_title_line(char *line, u64 *application_id, char **name) {
@@ -128,68 +116,80 @@ static bool read_title_line_at_offset(FILE *file, u64 offset, u64 *application_i
     return parse_title_line(line, application_id, name);
 }
 
-static bool title_index_read_file(TitleIndexEntry **entries_out, size_t *count_out) {
-    FILE *file = fopen(TITLE_INDEX_PATH, "rb");
-    if (!file) {
-        return false;
-    }
-
+static bool title_index_read_header(FILE *file, u32 *count_out) {
     unsigned char magic[8];
     u32 version = 0;
     u32 count = 0;
-    if (fread(magic, 1, sizeof(magic), file) != sizeof(magic) ||
+    if (fseek(file, 0, SEEK_SET) != 0 ||
+        fread(magic, 1, sizeof(magic), file) != sizeof(magic) ||
         fread(&version, sizeof(version), 1, file) != 1 ||
         fread(&count, sizeof(count), 1, file) != 1 ||
         memcmp(magic, "SHAIDX1", 7) != 0 ||
         magic[7] != '\0' ||
         version != 1 ||
         count == 0 ||
-        count > 100000) {
-        fclose(file);
+        count > TITLE_INDEX_MAX_ENTRIES) {
         return false;
     }
-
-    TitleIndexEntry *entries = malloc((size_t) count * sizeof(*entries));
-    if (!entries) {
-        fclose(file);
-        return false;
-    }
-
-    if (fread(entries, sizeof(*entries), count, file) != count) {
-        free(entries);
-        fclose(file);
-        return false;
-    }
-
-    fclose(file);
-    *entries_out = entries;
     *count_out = count;
     return true;
 }
 
+static bool title_index_read_entry(FILE *file, size_t index, TitleIndexEntry *entry) {
+    return fseek(file, (long) (TITLE_INDEX_HEADER_SIZE + index * sizeof(*entry)), SEEK_SET) == 0 &&
+           fread(entry, sizeof(*entry), 1, file) == 1;
+}
+
+// Streams the entries in small chunks to find the one pointing at the last
+// line of titles.txt, without holding the whole index in memory.
+static bool title_index_find_last_line(FILE *file, u32 count, TitleIndexEntry *last_out) {
+    TitleIndexEntry chunk[64];
+    TitleIndexEntry last = {0, 0};
+    bool have_last = false;
+    if (fseek(file, TITLE_INDEX_HEADER_SIZE, SEEK_SET) != 0) {
+        return false;
+    }
+    size_t remaining = count;
+    while (remaining > 0) {
+        size_t wanted = remaining < 64 ? remaining : 64;
+        if (fread(chunk, sizeof(chunk[0]), wanted, file) != wanted) {
+            return false;
+        }
+        for (size_t i = 0; i < wanted; ++i) {
+            if (!have_last || chunk[i].offset > last.offset) {
+                last = chunk[i];
+                have_last = true;
+            }
+        }
+        remaining -= wanted;
+    }
+    *last_out = last;
+    return have_last;
+}
+
 // The index stores byte offsets into titles.txt, so it breaks silently when the
 // text file changes (edited by hand, or checked out with CRLF line endings).
-static bool title_index_matches_text(const TitleIndexEntry *entries, size_t count) {
+static bool title_index_matches_text(FILE *index_file, u32 count) {
+    TitleIndexEntry samples[4];
+    if (!title_index_read_entry(index_file, 0, &samples[0]) ||
+        !title_index_read_entry(index_file, count / 2, &samples[1]) ||
+        !title_index_read_entry(index_file, count - 1, &samples[2]) ||
+        !title_index_find_last_line(index_file, count, &samples[3])) {
+        return false;
+    }
+
     FILE *file = fopen(TITLE_CACHE_PATH, "rb");
     if (!file) {
         return false;
     }
 
-    const TitleIndexEntry *last_line = &entries[0];
-    for (size_t i = 1; i < count; ++i) {
-        if (entries[i].offset > last_line->offset) {
-            last_line = &entries[i];
-        }
-    }
-
-    const TitleIndexEntry *samples[] = {&entries[0], &entries[count / 2], &entries[count - 1], last_line};
     char line[640];
     u64 application_id = 0;
     char *name = NULL;
     bool ok = true;
     for (size_t i = 0; ok && i < sizeof(samples) / sizeof(samples[0]); ++i) {
-        ok = read_title_line_at_offset(file, samples[i]->offset, &application_id, &name, line, sizeof(line)) &&
-             application_id == samples[i]->application_id;
+        ok = read_title_line_at_offset(file, samples[i].offset, &application_id, &name, line, sizeof(line)) &&
+             application_id == samples[i].application_id;
     }
 
     // Lines appended after the last indexed one are not in the index either.
@@ -201,24 +201,82 @@ static bool title_index_matches_text(const TitleIndexEntry *entries, size_t coun
     return ok;
 }
 
-// Collects (title id, line offset) pairs; with entries == NULL it only counts them.
-static size_t title_index_scan_text(FILE *file, TitleIndexEntry *entries, size_t capacity) {
-    size_t count = 0;
+static void title_index_load(void) {
+    if (g_title_index_loaded) {
+        return;
+    }
+    g_title_index_loaded = true;
+
+    FILE *file = fopen(TITLE_INDEX_PATH, "rb");
+    if (!file) {
+        LOG_W("title", "title index missing, using text search");
+        return;
+    }
+    u32 count = 0;
+    g_title_index_valid = title_index_read_header(file, &count) && title_index_matches_text(file, count);
+    fclose(file);
+    if (g_title_index_valid) {
+        g_title_index_count = count;
+        LOG_I("title", "title index ok entries=%u (searched on SD)", (unsigned) count);
+    } else {
+        LOG_W("title", "title index does not match titles.txt, using text search");
+    }
+}
+
+// Binary search straight on the SD card: ~15 small reads per lookup.
+static bool title_index_find(u64 application_id, u64 *offset_out) {
+    FILE *file = fopen(TITLE_INDEX_PATH, "rb");
+    if (!file) {
+        return false;
+    }
+
+    bool found = false;
+    size_t low = 0;
+    size_t high = g_title_index_count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        TitleIndexEntry entry;
+        if (!title_index_read_entry(file, mid, &entry)) {
+            break;
+        }
+        if (entry.application_id == application_id) {
+            *offset_out = entry.offset;
+            found = true;
+            break;
+        }
+        if (entry.application_id < application_id) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+
+    fclose(file);
+    return found;
+}
+
+// Fallback when the index is missing or stale: one pass over titles.txt with
+// a fixed line buffer, instead of rebuilding the index in memory.
+static bool title_text_find(u64 application_id, u64 *offset_out) {
+    FILE *file = fopen(TITLE_CACHE_PATH, "rb");
+    if (!file) {
+        return false;
+    }
+
     char line[640];
     long offset = ftell(file);
+    bool found = false;
     while (fgets(line, sizeof(line), file)) {
         long next_offset = ftell(file);
         size_t len = strlen(line);
         bool complete = len > 0 && line[len - 1] == '\n';
 
-        u64 application_id = 0;
+        u64 parsed_id = 0;
         char *name = NULL;
-        if (parse_title_line(line, &application_id, &name)) {
-            if (entries && count < capacity) {
-                entries[count].application_id = application_id;
-                entries[count].offset = (u64) offset;
-            }
-            count++;
+        if (parse_title_line(line, &parsed_id, &name) && parsed_id == application_id) {
+            *offset_out = (u64) offset;
+            found = true;
+            break;
         }
 
         // Skip the rest of an overlong line so the next offset starts a new line.
@@ -229,66 +287,9 @@ static size_t title_index_scan_text(FILE *file, TitleIndexEntry *entries, size_t
         }
         offset = next_offset;
     }
-    return count;
-}
 
-static bool title_index_build_from_text(TitleIndexEntry **entries_out, size_t *count_out) {
-    FILE *file = fopen(TITLE_CACHE_PATH, "rb");
-    if (!file) {
-        return false;
-    }
-
-    // Two passes keep peak memory at the final index size; the sysmodule heap is small.
-    size_t count = title_index_scan_text(file, NULL, 0);
-    TitleIndexEntry *entries = count > 0 && count <= 100000 ? malloc(count * sizeof(*entries)) : NULL;
-    if (!entries || fseek(file, 0, SEEK_SET) != 0) {
-        free(entries);
-        fclose(file);
-        return false;
-    }
-    size_t found = title_index_scan_text(file, entries, count);
     fclose(file);
-    if (found < count) {
-        count = found;
-    }
-    if (count == 0) {
-        free(entries);
-        return false;
-    }
-
-    qsort(entries, count, sizeof(*entries), compare_title_entries_by_offset);
-    size_t unique = 1;
-    for (size_t i = 1; i < count; ++i) {
-        if (entries[i].application_id != entries[unique - 1].application_id) {
-            entries[unique++] = entries[i];
-        }
-    }
-
-    *entries_out = entries;
-    *count_out = unique;
-    return true;
-}
-
-static void title_index_load(void) {
-    if (g_title_index_loaded) {
-        return;
-    }
-    g_title_index_loaded = true;
-
-    TitleIndexEntry *entries = NULL;
-    size_t count = 0;
-    if (title_index_read_file(&entries, &count) && title_index_matches_text(entries, count)) {
-        g_title_index_entries = entries;
-        g_title_index_entry_count = count;
-        return;
-    }
-    free(entries);
-    entries = NULL;
-
-    if (title_index_build_from_text(&entries, &count)) {
-        g_title_index_entries = entries;
-        g_title_index_entry_count = count;
-    }
+    return found;
 }
 
 static bool read_title_name_at_offset(u64 offset, char *out, size_t out_size) {
@@ -313,7 +314,7 @@ static bool read_title_name_at_offset(u64 offset, char *out, size_t out_size) {
 }
 
 bool title_cache_lookup(u64 application_id, char *out, size_t out_size) {
-    if (application_id == 0 || out_size == 0) {
+    if (application_id < TITLE_FIRST_APPLICATION_ID || out_size == 0) {
         return false;
     }
 
@@ -322,20 +323,22 @@ bool title_cache_lookup(u64 application_id, char *out, size_t out_size) {
         return true;
     }
 
+    // A running title that is not in the database (homebrew forwarders, new
+    // releases) would otherwise hit the SD card on every scan.
+    if (g_last_missed_application_id == application_id) {
+        return false;
+    }
+
     title_index_load();
-    if (!g_title_index_entries || g_title_index_entry_count == 0) {
+    u64 offset = 0;
+    bool found = g_title_index_valid ? title_index_find(application_id, &offset)
+                                     : title_text_find(application_id, &offset);
+    if (!found) {
+        g_last_missed_application_id = application_id;
         return false;
     }
 
-    TitleIndexEntry wanted;
-    wanted.application_id = application_id;
-    wanted.offset = 0;
-    TitleIndexEntry *entry = bsearch(&wanted, g_title_index_entries, g_title_index_entry_count, sizeof(*g_title_index_entries), compare_title_entries);
-    if (!entry) {
-        return false;
-    }
-
-    return read_title_name_at_offset(entry->offset, out, out_size) && g_cached_application_id == application_id;
+    return read_title_name_at_offset(offset, out, out_size) && g_cached_application_id == application_id;
 }
 
 void title_cache_init(void) {
@@ -476,78 +479,114 @@ int title_cache_get_max_players(u64 application_id, const char *name) {
     return 1;
 }
 
+static bool g_installed_refreshed = false;
+
+bool title_cache_installed_ready(void) {
+    return g_installed_refreshed;
+}
+
+static u64 title_cache_uptime_s(void) {
+    return armTicksToNs(armGetSystemTick()) / 1000000000ULL;
+}
+
+static void add_installed_game(size_t *found, u64 app_id, const char *raw_name) {
+    for (size_t d = 0; d < *found; ++d) {
+        if (g_installed_games[d].application_id == app_id) {
+            return;
+        }
+    }
+    char name[128];
+    snprintf(name, sizeof(name), "%s", raw_name);
+    trim_line(name);
+    if (name[0] == '\0') {
+        snprintf(name, sizeof(name), "0x%016llX", (unsigned long long) app_id);
+    }
+    InstalledGame *game = &g_installed_games[*found];
+    game->application_id = app_id;
+    snprintf(game->name, sizeof(game->name), "%s", name);
+    game->max_players = title_cache_get_max_players(app_id, name);
+    (*found)++;
+}
+
 size_t title_cache_refresh_installed_games(void) {
+    // qlaunch lists the installed titles through ns while the console boots;
+    // a sysmodule holding ns at that point left the home menu on a black
+    // screen with the MQTT thread blocked inside ns. Wait until boot is over.
+    if (title_cache_uptime_s() < TITLE_CACHE_MIN_UPTIME_S) {
+        // Several callers ask while booting; log it once.
+        static bool deferred_logged = false;
+        if (!deferred_logged) {
+            deferred_logged = true;
+            LOG_I("title", "installed games scan deferred until %us uptime", (unsigned) TITLE_CACHE_MIN_UPTIME_S);
+        }
+        return g_installed_game_count;
+    }
+
     title_index_load();
 
-    size_t found = 0;
-    Result rc = nsInitialize();
-    if (R_SUCCEEDED(rc)) {
+    // 1. Only the record list is read while ns is open.
+    static u64 app_ids[MAX_INSTALLED_GAMES];
+    size_t app_count = 0;
+    bool ns_ok = false;
+    if (R_SUCCEEDED(nsInitialize())) {
+        ns_ok = true;
         s32 offset = 0;
         NsApplicationRecord records[32];
-        s32 out_count = 0;
-
-        NsApplicationControlData *ctrl_data = malloc(sizeof(NsApplicationControlData));
-
-        while (found < MAX_INSTALLED_GAMES) {
-            s32 fetch_count = (MAX_INSTALLED_GAMES - found > 32) ? 32 : (s32)(MAX_INSTALLED_GAMES - found);
-            Result list_rc = nsListApplicationRecord(records, fetch_count, offset, &out_count);
-            if (R_FAILED(list_rc) || out_count <= 0) {
+        while (app_count < MAX_INSTALLED_GAMES) {
+            s32 out_count = 0;
+            s32 fetch_count = (MAX_INSTALLED_GAMES - app_count > 32) ? 32 : (s32) (MAX_INSTALLED_GAMES - app_count);
+            if (R_FAILED(nsListApplicationRecord(records, fetch_count, offset, &out_count)) || out_count <= 0) {
                 break;
             }
-
-            for (s32 i = 0; i < out_count && found < MAX_INSTALLED_GAMES; ++i) {
-                u64 app_id = records[i].application_id;
-                if (app_id == 0) {
-                    continue;
-                }
-
-                char name[128] = "";
-                if (!title_cache_lookup(app_id, name, sizeof(name))) {
-                    if (ctrl_data) {
-                        size_t actual_size = 0;
-                        if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, app_id, ctrl_data, sizeof(*ctrl_data), &actual_size))) {
-                            NacpLanguageEntry *lang_entry = NULL;
-                            if (R_SUCCEEDED(nacpGetLanguageEntry(&ctrl_data->nacp, &lang_entry)) && lang_entry && lang_entry->name[0] != '\0') {
-                                size_t lang_name_len = strnlen(lang_entry->name, sizeof(name) - 1);
-                                memcpy(name, lang_entry->name, lang_name_len);
-                                name[lang_name_len] = '\0';
-                            }
-                        }
-                    }
-                }
-
-                if (name[0] == '\0') {
-                    snprintf(name, sizeof(name), "0x%016llX", (unsigned long long) app_id);
-                }
-                trim_line(name);
-
-                // Avoid duplicates
-                bool dup = false;
-                for (size_t d = 0; d < found; ++d) {
-                    if (g_installed_games[d].application_id == app_id) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup) {
-                    g_installed_games[found].application_id = app_id;
-                    size_t name_len = strlen(name);
-                    if (name_len >= sizeof(g_installed_games[found].name)) {
-                        name_len = sizeof(g_installed_games[found].name) - 1;
-                    }
-                    memcpy(g_installed_games[found].name, name, name_len);
-                    g_installed_games[found].name[name_len] = '\0';
-                    g_installed_games[found].max_players = title_cache_get_max_players(app_id, name);
-                    found++;
+            for (s32 i = 0; i < out_count && app_count < MAX_INSTALLED_GAMES; ++i) {
+                if (records[i].application_id != 0) {
+                    app_ids[app_count++] = records[i].application_id;
                 }
             }
             offset += out_count;
         }
-
-        if (ctrl_data) {
-            free(ctrl_data);
-        }
         nsExit();
+    }
+
+    // 2. Names come from the title database on the SD card, with ns closed.
+    size_t found = 0;
+    static bool missing[MAX_INSTALLED_GAMES];
+    size_t missing_count = 0;
+    for (size_t i = 0; i < app_count; ++i) {
+        char name[128] = "";
+        missing[i] = !title_cache_lookup(app_ids[i], name, sizeof(name));
+        if (missing[i]) {
+            missing_count++;
+        } else {
+            add_installed_game(&found, app_ids[i], name);
+        }
+    }
+
+    // 3. ns is opened again only for titles the database does not know.
+    if (missing_count > 0 && R_SUCCEEDED(nsInitialize())) {
+        NsApplicationControlData *ctrl_data = malloc(sizeof(NsApplicationControlData));
+        for (size_t i = 0; i < app_count && found < MAX_INSTALLED_GAMES; ++i) {
+            if (!missing[i]) {
+                continue;
+            }
+            char name[128] = "";
+            size_t actual_size = 0;
+            if (ctrl_data && R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, app_ids[i], ctrl_data, sizeof(*ctrl_data), &actual_size))) {
+                NacpLanguageEntry *lang_entry = NULL;
+                if (R_SUCCEEDED(nacpGetLanguageEntry(&ctrl_data->nacp, &lang_entry)) && lang_entry && lang_entry->name[0] != '\0') {
+                    size_t name_len = strnlen(lang_entry->name, sizeof(name) - 1);
+                    memcpy(name, lang_entry->name, name_len);
+                    name[name_len] = '\0';
+                }
+            }
+            add_installed_game(&found, app_ids[i], name);
+        }
+        free(ctrl_data);
+        nsExit();
+    }
+    LOG_I("title", "installed games scan: %u titles, %u from ns", (unsigned) found, (unsigned) missing_count);
+    if (ns_ok) {
+        g_installed_refreshed = true;
     }
 
     // If NS service didn't find any games or failed, populate from titles.txt

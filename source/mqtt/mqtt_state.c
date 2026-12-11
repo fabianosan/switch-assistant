@@ -169,10 +169,18 @@ static bool scan_process_list_for_known_game(AppState *state, u64 *pid_out, u64 
         process_count = (s32) (sizeof(process_ids) / sizeof(process_ids[0]));
     }
 
+    int program_ids_read = 0;
+    int applications_checked = 0;
     for (s32 i = 0; i < process_count; ++i) {
         u64 program_id = 0;
         if (!get_program_id_quiet(process_ids[i], &program_id)) {
             continue;
+        }
+        ++program_ids_read;
+        // System modules and applets sit below the application id range and
+        // are skipped by title_cache_lookup without touching the SD card.
+        if (program_id >= 0x0100000000010000ULL) {
+            ++applications_checked;
         }
         if (!title_cache_lookup(program_id, name, name_size)) {
             continue;
@@ -183,7 +191,7 @@ static bool scan_process_list_for_known_game(AppState *state, u64 *pid_out, u64 
     }
 
     if (best_program_id == 0) {
-        set_game_status(state, "process scan no known game count=%d", process_count);
+        set_game_status(state, "process scan no known game count=%d ids=%d apps=%d", process_count, program_ids_read, applications_checked);
         return false;
     }
 
@@ -753,9 +761,15 @@ void mqtt_publish_switch_sensors(AppState *state, int fd, const AppConfig *confi
     // appletGetOperationMode() needs an applet: in the sysmodule it always
     // reported handheld. The apm performance mode is Boost only when docked.
     ApmPerformanceMode perf_mode = ApmPerformanceMode_Invalid;
-    if (svc_mqtt_is_open(SvcId_Apm) && R_SUCCEEDED(apmGetPerformanceMode(&perf_mode)) && perf_mode != ApmPerformanceMode_Invalid) {
-        publish_if_changed(fd, config, snapshot, force, "docked", snapshot->docked, sizeof(snapshot->docked),
-                           perf_mode == ApmPerformanceMode_Boost ? "ON" : "OFF");
+    // apm is opened only for this read: am needs apm sessions to launch
+    // applications and fails with InitFail_AM when none are left.
+    if (R_SUCCEEDED(svc_open(SvcId_Apm))) {
+        Result apm_rc = apmGetPerformanceMode(&perf_mode);
+        svc_close(SvcId_Apm);
+        if (R_SUCCEEDED(apm_rc) && perf_mode != ApmPerformanceMode_Invalid) {
+            publish_if_changed(fd, config, snapshot, force, "docked", snapshot->docked, sizeof(snapshot->docked),
+                               perf_mode == ApmPerformanceMode_Boost ? "ON" : "OFF");
+        }
     }
     if (svc_mqtt_is_open(SvcId_Ts)) {
         s32 soc_temp = 0;
@@ -769,9 +783,11 @@ void mqtt_publish_switch_sensors(AppState *state, int fd, const AppConfig *confi
         snprintf(value, sizeof(value), "%llu", (unsigned long long) uptime_s);
         publish_if_changed(fd, config, snapshot, force, "uptime", snapshot->uptime, sizeof(snapshot->uptime), value);
     }
-    if (svc_mqtt_is_open(SvcId_Nifm)) {
+    if (state->svc_nifm_ready && R_SUCCEEDED(svc_open(SvcId_Nifm))) {
         u32 rssi = 0;
-        if (R_SUCCEEDED(nifmGetInternetConnectionStatus(NULL, &rssi, NULL))) {
+        Result nifm_rc = nifmGetInternetConnectionStatus(NULL, &rssi, NULL);
+        svc_close(SvcId_Nifm);
+        if (R_SUCCEEDED(nifm_rc)) {
             snprintf(value, sizeof(value), "%u", rssi);
             publish_if_changed(fd, config, snapshot, force, "wifi_rssi", snapshot->wifi_rssi, sizeof(snapshot->wifi_rssi), value);
         }

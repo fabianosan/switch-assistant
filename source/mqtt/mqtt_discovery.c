@@ -680,6 +680,19 @@ void mqtt_clear_old_discovery_topics(AppState *state, int fd, const AppConfig *c
     }
 }
 
+void mqtt_publish_game_discovery(AppState *state, int fd, const AppConfig *config) {
+    title_cache_refresh_installed_games();
+    publish_discovery_remote(state, fd, config);
+    publish_discovery_media_player(state, fd, config);
+    publish_discovery_select_game(state, fd, config);
+    publish_discovery_select_game_players(state, fd, config, "game_2p", "2-Player Games", 2, "mdi:account-multiple");
+    publish_discovery_select_game_players(state, fd, config, "game_4p", "4-Player Games", 4, "mdi:account-group");
+    publish_discovery_select_game_players(state, fd, config, "game_8p", "8+ Player Games", 8, "mdi:account-group-outline");
+    publish_discovery_sensor_games_count(state, fd, config, "games_2p", "2-Player Games", "mdi:account-multiple");
+    publish_discovery_sensor_games_count(state, fd, config, "games_4p", "4-Player Games", "mdi:account-group");
+    publish_discovery_sensor_games_count(state, fd, config, "games_8p", "8+ Player Games", "mdi:account-group-outline");
+}
+
 void mqtt_publish_sensor_discovery(AppState *state, int fd, const AppConfig *config) {
     // Home Assistant Battery Integration (Core battery % and charging stay enabled)
     publish_discovery_sensor_ext(state, fd, config, "sensor", "battery", "Battery", "battery", "%", "measurement", NULL, NULL, true);
@@ -748,16 +761,9 @@ void mqtt_publish_sensor_discovery(AppState *state, int fd, const AppConfig *con
     publish_discovery_update(state, fd, config);
     publish_discovery_atmosphere_update(state, fd, config);
 
-    title_cache_refresh_installed_games();
-    publish_discovery_remote(state, fd, config);
-    publish_discovery_media_player(state, fd, config);
-    publish_discovery_select_game(state, fd, config);
-    publish_discovery_select_game_players(state, fd, config, "game_2p", "2-Player Games", 2, "mdi:account-multiple");
-    publish_discovery_select_game_players(state, fd, config, "game_4p", "4-Player Games", 4, "mdi:account-group");
-    publish_discovery_select_game_players(state, fd, config, "game_8p", "8+ Player Games", 8, "mdi:account-group-outline");
-    publish_discovery_sensor_games_count(state, fd, config, "games_2p", "2-Player Games", "mdi:account-multiple");
-    publish_discovery_sensor_games_count(state, fd, config, "games_4p", "4-Player Games", "mdi:account-group");
-    publish_discovery_sensor_games_count(state, fd, config, "games_8p", "8+ Player Games", "mdi:account-group-outline");
+    // During boot the installed-games scan is skipped (see title_cache.h); the
+    // game entities are then published again by the MQTT loop once it ran.
+    mqtt_publish_game_discovery(state, fd, config);
     publish_discovery_event(state, fd, config);
     publish_discovery_sensor(state, fd, config, "binary_sensor", "docked", "Docked", "plug", NULL, NULL);
     if (state->svc_ts_ready) {

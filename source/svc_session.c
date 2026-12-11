@@ -95,15 +95,16 @@ void svc_mqtt_open_all(AppState *state) {
     svc_mqtt_open_one(SvcId_Audctl, state->svc_audctl_ready);
     svc_mqtt_open_one(SvcId_Pminfo, state->svc_pminfo_ready);
     svc_mqtt_open_one(SvcId_Hid, state->svc_hid_ready);
-    svc_mqtt_open_one(SvcId_Nifm, true);
-    if (svc_mqtt_is_open(SvcId_Nifm) && !state->svc_nifm_ready) {
+    // nifm and apm are opened per use (svc_open/svc_close around each read),
+    // not per connection: holding them made am fail to open new applications
+    // (libnx InitFail_AM, 2345-0031) while the sysmodule was connected, and
+    // am uses apm for every application it launches. Only probe nifm here.
+    if (!state->svc_nifm_ready && R_SUCCEEDED(svc_open(SvcId_Nifm))) {
+        svc_close(SvcId_Nifm);
         mutexLock(&state->lock);
         state->svc_nifm_ready = true;
         mutexUnlock(&state->lock);
     }
-    // apm always exists; its performance mode is how a sysmodule tells docked
-    // from handheld (appletGetOperationMode only works in applets).
-    svc_mqtt_open_one(SvcId_Apm, true);
     // tsGetTemperature returns IncompatSysVer on 17.0.0+, so ts would only cost IPC there.
     svc_mqtt_open_one(SvcId_Ts, state->svc_ts_ready && hosversionBefore(17, 0, 0));
 }
