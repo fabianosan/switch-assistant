@@ -257,9 +257,11 @@ size_t logger_dump_diagnostics_json(AppState *state, const AppConfig *config, ch
     const char *mac_str = (state && state->cached_mac[0] != '\0') ? state->cached_mac : "00:00:00:00:00:00";
 
     u32 rssi = 0;
-    // Runs on the MQTT thread: these sessions are open while MQTT is connected.
-    if (svc_mqtt_is_open(SvcId_Nifm)) {
+    // nifm is opened per use (see svc_mqtt_open_all); the sessions below are
+    // open while MQTT is connected, since this runs on the MQTT thread.
+    if (state && state->svc_nifm_ready && R_SUCCEEDED(svc_open(SvcId_Nifm))) {
         nifmGetInternetConnectionStatus(NULL, &rssi, NULL);
+        svc_close(SvcId_Nifm);
     }
 
     u32 battery_pct = 0;

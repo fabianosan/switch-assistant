@@ -5,6 +5,7 @@
 #include "mqtt/mqtt_state.h"
 #include "mqtt/mqtt_commands.h"
 #include "svc_session.h"
+#include "title_cache.h"
 
 #include <switch.h>
 
@@ -33,6 +34,7 @@ static void mqtt_loop(void *arg) {
     u64 last_sensor_poll_ms = 0;
     u64 last_heartbeat_ms = 0;
     u64 last_overlay_poll_ms = 0;
+    u64 next_game_scan_ms = 0;
     app_state_push_log(state, "MQTT thread started");
 
     while (true) {
@@ -322,6 +324,20 @@ static void mqtt_loop(void *arg) {
                 }
                 mqtt_publish_switch_sensors(state, fd, &config, &sensor_snapshot, false);
                 last_sensor_poll_ms = now;
+
+                // The installed-games scan is skipped while the console boots
+                // (qlaunch needs ns then); run it once boot is over and publish
+                // the game entities again. Retry at most once a minute.
+                if (!title_cache_installed_ready() && now >= next_game_scan_ms &&
+                    armTicksToNs(armGetSystemTick()) / 1000000000ULL >= TITLE_CACHE_MIN_UPTIME_S) {
+                    mqtt_publish_game_discovery(state, fd, &config);
+                    next_game_scan_ms = now + 60000;
+                    if (title_cache_installed_ready()) {
+                        // Game counts and lists are only sent on a forced publish.
+                        sensor_snapshot.topic_cache_count = 0;
+                        mqtt_publish_switch_sensors(state, fd, &config, &sensor_snapshot, true);
+                    }
+                }
             }
 
             if (now - last_heartbeat_ms >= MQTT_HEARTBEAT_INTERVAL_MS) {
